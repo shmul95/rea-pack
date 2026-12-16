@@ -1,0 +1,145 @@
+name: Bump rea-agents
+
+on:
+  schedule:
+    - cron: "23 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bump
+  cancel-in-progress: false
+
+jobs:
+  candidate:
+    name: Find and prepare a newer version
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    outputs:
+      bumped: ${{ steps.detect.outputs.bumped }}
+      version: ${{ steps.detect.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+            accept-flake-config = false
+
+      - name: Run bump script
+        run: nix shell nixpkgs#jq nixpkgs#nodejs_22 nixpkgs#gnutar -c scripts/bump.sh > bump.log
+
+      - name: Detect result
+        id: detect
+        run: |
+          cat bump.log
+          if grep -q '^bumped ' bump.log; then
+            version=$(sed -nE 's/^bumped .* -> ([0-9]+\.[0-9]+\.[0-9]+)$/\1/p' bump.log | head -n1)
+            if ! [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "unexpected version in bump.log" >&2
+              exit 1
+            fi
+            echo "bumped=true" >> "$GITHUB_OUTPUT"
+            echo "version=$version" >> "$GITHUB_OUTPUT"
+            git diff --binary > bump.patch
+          else
+            echo "bumped=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload patch
+        if: steps.detect.outputs.bumped == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: bump-patch
+          path: bump.patch
+          if-no-files-found: error
+
+  verify:
+    name: Verify bump (${{ matrix.system }})
+    needs: candidate
+    if: needs.candidate.outputs.bumped == 'true'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - system: x86_64-linux
+            runner: ubuntu-latest
+          - system: aarch64-linux
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+
+      - name: Download patch
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: bump-patch
+
+      - name: Apply patch
+        run: git apply bump.patch
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+            accept-flake-config = false
+
+      - name: Build rea package
+        run: nix build .#rea --print-build-logs
+
+      - name: nix flake check
+        run: nix flake check --print-build-logs
+
+  publish:
+    name: Commit, tag and push
+    needs: [candidate, verify]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+
+      - name: Download patch
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: bump-patch
+
+      - name: Apply patch and commit
+        env:
+          VERSION: ${{ needs.candidate.outputs.version }}
+        run: |
+          if ! [[ $VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "invalid version" >&2
+            exit 1
+          fi
+          git apply bump.patch
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "chore: bump rea-agents to $VERSION"
+          git tag "v$VERSION"
+
+      - name: Push
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          VERSION: ${{ needs.candidate.outputs.version }}
+        run: git push "https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git" HEAD:main "v${VERSION}"
